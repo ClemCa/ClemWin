@@ -4,7 +4,7 @@ namespace ClemWin
     {
         private List<Window> _whitelist = new();
         public bool WhiteListMode = false;
-        public static event Action OnWhitelistUpdated = delegate { };
+        public event Action OnWhitelistUpdated = delegate { };
         public void Toggle(Window window)
         {
             WhiteListMode = true;

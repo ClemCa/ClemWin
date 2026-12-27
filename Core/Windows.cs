@@ -1,4 +1,4 @@
-using System.Diagnostics;
+using WindowsTweakingFramework.Windows;
 using System.Runtime.InteropServices;
 using System.Text.Json.Serialization;
 
@@ -6,23 +6,18 @@ namespace ClemWin
 {
     public class Windows
     {
-        public Windows(HotkeyWindow hotkeyWindow, WhiteList whiteList)
+        private readonly Func<IReadOnlyList<ApplicationWindow>> applications;
+        private readonly Func<IReadOnlyList<DesktopDisplay>> displays;
+
+        public Windows(WhiteList whiteList, Func<IReadOnlyList<ApplicationWindow>> applications,
+            Func<IReadOnlyList<DesktopDisplay>> displays)
         {
+            this.applications = applications;
+            this.displays = displays;
             whitelistManager = whiteList;
             for (int i = 0; i < 10; i++)
             {
-                KeyCode keyCode = Utils.KeyCodeFrom(i);
-                int layoutId = i + 0;
-                hotkeyWindow.RegisterHotkey(HotkeyModifiers.Win | HotkeyModifiers.Alt, keyCode, () =>
-                {
-                    Console.WriteLine($"Saving layout {layoutId}");
-                    SaveLayout(layoutId);
-                });
-                hotkeyWindow.RegisterHotkey(HotkeyModifiers.Win | HotkeyModifiers.Ctrl, keyCode, () =>
-                {
-                    Console.WriteLine($"Restoring layout {layoutId}");
-                    RestoreLayout(layoutId);
-                });
+                int layoutId = i;
                 Layout? layout = Storage.LoadData(layoutId, ref Screens);
                 if (layout != null)
                 {
@@ -34,9 +29,6 @@ namespace ClemWin
                     Console.WriteLine($"No layout found for ID {layoutId}");
                 }
             }
-            hotkeyWindow.RegisterHotkey(HotkeyModifiers.Ctrl | HotkeyModifiers.Shift, KeyCode.Enter, WhitelistToggle);
-            hotkeyWindow.RegisterHotkey(HotkeyModifiers.Win, KeyCode.Enter, WhitelistToggle);
-            hotkeyWindow.RegisterHotkey(HotkeyModifiers.Ctrl | HotkeyModifiers.Alt, KeyCode.Enter, ClearWhitelist);
         }
         internal List<Layout> Layouts = [];
         internal List<Screen> Screens = [];
@@ -68,13 +60,6 @@ namespace ClemWin
         static extern bool IsIconic(IntPtr hWnd);
         [DllImport("user32.dll")]
         static extern bool IsZoomed(IntPtr hWnd);
-        [DllImport("user32.dll")]
-        static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
-        [DllImport("user32.dll")]
-        static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFOEXA lpmi);
-        [DllImport("user32.dll")]
-        static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr lprcClip, MonitorEnumProc lpfnEnum, IntPtr dwData);
-        private delegate bool MonitorEnumProc(IntPtr hMonitor, IntPtr hdcMonitor, ref RECT lprcMonitor, IntPtr dwData);
 
         [StructLayout(LayoutKind.Sequential)]
         public struct RECT
@@ -83,24 +68,6 @@ namespace ClemWin
             public int Top;
             public int Right;
             public int Bottom;
-        }
-        [StructLayout(LayoutKind.Sequential)]
-        public struct MONITORINFOEXA
-        {
-            public int cbSize;
-            public RECT rcMonitor;
-            public RECT rcWork;
-            public int dwFlags;
-            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
-            public string szDevice;
-            public MONITORINFOEXA()
-            {
-                cbSize = Marshal.SizeOf<MONITORINFOEXA>();
-                rcMonitor = new RECT();
-                rcWork = new RECT();
-                dwFlags = 0;
-                szDevice = string.Empty;
-            }
         }
         private static readonly IntPtr HWND_TOP = new IntPtr(0);
         private static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
@@ -137,10 +104,10 @@ namespace ClemWin
                 Layouts.Add(layout);
             }
             layout.Tiles.Clear();
-            var allWindowsOrdered = Fetcher.GetWindowsOrdered();
-            foreach (var (handle, process, zIndex) in allWindowsOrdered)
+            foreach (var (window, bounds) in Snapshot())
             {
-                if (!whitelistManager.InWhitelist(process.Id.ToString(), process.ProcessName))
+                nint handle = (nint)window.Handle;
+                if (!whitelistManager.InWhitelist(window))
                 {
                     continue;
                 }
@@ -158,9 +125,7 @@ namespace ClemWin
                 {
                     mode = TileMode.Maximized;
                 }
-                Bounds bounds = GetWindowBounds(handle);
                 Tile tile = layout.GetMatchingTile(mode, bounds) ?? new(mode, bounds);
-                Window window = new(process.MainWindowTitle, process.ProcessName, process.Id.ToString(), handle, zIndex);
 
                 Console.WriteLine($"Window: {window.Title}, Process: {window.ProcessName}, Mode: {mode}, Bounds: {bounds.Left}, {bounds.Top}, {bounds.Right}, {bounds.Bottom}");
                 tile.Windows.Add(window);
@@ -179,8 +144,9 @@ namespace ClemWin
             {
                 return; // Layout not found
             }
-            List<(Tile tile, Window window)?> allWindows = Fetcher.GetWindows()
-                .Select(p => layout.SearchWindow(p.process.Id.ToString(), p.process.ProcessName, p.handle, p.process.MainWindowTitle))
+            var snapshot = Snapshot();
+            List<(Tile tile, Window window)?> allWindows = snapshot
+                .Select(p => layout.SearchWindow(p.Window.ProcessID, p.Window.ProcessName, (nint)p.Window.Handle, p.Window.Title))
                 .Where(p => p.HasValue && whitelistManager.InWhitelist(p.Value.window))
 #pragma warning disable CS8629 // Nullable value type may be null
                 .OrderByDescending(p => p.Value.window.ZIndex)
@@ -191,97 +157,48 @@ namespace ClemWin
             {
                 if (target == null)
                     continue;
-                SetWindow((nint)target.Value.window.Handle, target.Value.tile, target.Value.window.Title);
+                var match = target.Value.window;
+                var current = snapshot.First(p => p.Window.Handle == match.Handle);
+                SetWindow((nint)match.Handle, target.Value.tile, match.Title, current.Bounds);
             }
             if (layout != null)
             {
                 Storage.SaveData(layout);
             }
         }
-        public void WhitelistToggle()
+        public void WhitelistToggle(nint foreground)
         {
-            Console.WriteLine("Toggling whitelist for current window");
-            (IntPtr handle, Process? process) = Fetcher.GetCurrentWindow();
-            if (handle == IntPtr.Zero || process == null)
-            {
-                Console.WriteLine("No current window found to whitelist.");
-                return;
-            }
-            Window window = new Window(
-                process.MainWindowTitle,
-                process.ProcessName,
-                process.Id.ToString(),
-                handle.ToInt64(),
-                0 // ZIndex is not used in whitelist
-            );
-            whitelistManager.Toggle(window);
+            var app = applications().FirstOrDefault(w => w.Handle == foreground);
+            if (app != null) whitelistManager.Toggle(Describe(app, 0));
         }
         public void ClearWhitelist()
         {
             whitelistManager.Consume();
             Console.WriteLine("Cleared whitelist");
         }
-        public Screen GetScreen(string name)
-        {
-            foreach (var screen in Screens)
-            {
-                if (screen.Name == name)
-                {
-                    return screen;
-                }
-            }
-            Console.WriteLine($"Screen not found: {name}");
-            return new Screen(name, 0, 0, 0, 0, (96, 96)); // Default screen if not found
-        }
-        public Screen GetScreen(IntPtr handle)
-        {
-            MONITORINFOEXA monitorInfo = new();
-            monitorInfo.cbSize = Marshal.SizeOf<MONITORINFOEXA>();
-            IntPtr monitorHandle = MonitorFromWindow(handle, 0);
-            _ = GetMonitorInfo(monitorHandle, ref monitorInfo);
-            foreach (var screen in Screens)
-            {
-                if (screen.Name == monitorInfo.szDevice)
-                {
-                    return screen;
-                }
-            }
-            Console.WriteLine($"New screen found: {monitorInfo.szDevice}");
-            // get dpi
-            int dpiX, dpiY;
-            using (Graphics graphics = Graphics.FromHwnd(handle))
-            {
-                dpiX = (int)graphics.DpiX;
-                dpiY = (int)graphics.DpiY;
-            }
+        private static Window Describe(ApplicationWindow app, int index) =>
+            new(app.Title, Search.ProcessName(app), app.ProcessId.ToString(), app.Handle, index);
 
-            var newScreen = new Screen(
-                monitorInfo.szDevice,
-                monitorInfo.rcMonitor.Left,
-                monitorInfo.rcMonitor.Top,
-                monitorInfo.rcMonitor.Right - monitorInfo.rcMonitor.Left,
-                monitorInfo.rcMonitor.Bottom - monitorInfo.rcMonitor.Top,
-                DPI: (dpiX, dpiY)
-            );
-            Screens.Add(newScreen);
-            return newScreen;
-        }
-        public Bounds GetWindowBounds(IntPtr handle)
+        internal List<(Window Window, Bounds Bounds)> Snapshot()
         {
-            Space space = GetWindowSpace(handle);
-            Screen screen = GetScreen(handle);
-            return screen.FromDesktop(space);
+            var screens = displays().ToDictionary(d => d.Id, d =>
+            {
+                int dpi = (int)Math.Round(d.Scale * 96);
+                return new Screen(d.Id, d.X, d.Y, d.Width, d.Height, (dpi, dpi));
+            });
+            List<(Window, Bounds)> result = [];
+            // Existing layouts identify one main window per process.
+            foreach (var app in applications().DistinctBy(w => w.ProcessId))
+            {
+                if (app.MonitorId == null || !screens.TryGetValue(app.MonitorId, out var screen) ||
+                    !GetWindowRect(app.Handle, out var rect)) continue;
+                var space = new Space(rect.Left, rect.Top, rect.Right - rect.Left, rect.Bottom - rect.Top);
+                result.Add((Describe(app, result.Count), screen.FromDesktop(space)));
+            }
+            return result;
         }
-        private Space GetWindowSpace(IntPtr handle)
+        private void SetWindow(IntPtr handle, Tile tile, string name, Bounds currentBounds)
         {
-            RECT rect;
-            _ = GetWindowRect(handle, out rect);
-            return new Space(rect.Left, rect.Top, rect.Right - rect.Left, rect.Bottom - rect.Top);
-        }
-        private void SetWindow(IntPtr handle, Tile tile, string name)
-        {
-            // if it hasn't changed we don't do shit
-            var currentBounds = GetWindowBounds(handle);
             bool isMinimized = IsIconic(handle);
             bool isMaximized = IsZoomed(handle);
             bool isFullscreen = (GetWindowLongPtr(handle, GWL_STYLE) & WS_POPUP) != 0;
@@ -360,18 +277,6 @@ namespace ClemWin
             _ = RedrawWindow(handle, IntPtr.Zero, IntPtr.Zero, RDW_INVALIDATE | RDW_UPDATENOW);
         }
 
-        public void ShowWindow(nint handle)
-        {
-            bool minimized = IsIconic(handle);
-            if (minimized)
-            {
-                _ = ShowWindow(handle, SW_RESTORE);
-            }
-            _ = SetWindowPos(handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
-            _ = SetWindowPos(handle, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
-            _ = SetForegroundWindow(handle);
-            _ = RedrawWindow(handle, IntPtr.Zero, IntPtr.Zero, RDW_INVALIDATE | RDW_UPDATENOW);
-        }
 
     }
     [JsonSourceGenerationOptions(WriteIndented = true)]
