@@ -10,6 +10,8 @@
 .vs/
 
 # Build results
+/dist/
+/.wtf/local/
 [Dd]ebug/
 [Dd]ebugPublic/
 [Rr]elease/

@@ -4,7 +4,7 @@ using WindowsTweakingFramework.Windows;
 
 namespace ClemWin;
 
-[Plugin("clemwin", Name = "ClemWin", Version = "2.0.0", Permissions = PluginPermissions.Desktop)]
+[Plugin("clemca.clemwin", Name = "ClemWin", Version = "2.0.0", Permissions = PluginPermissions.Desktop)]
 public sealed class ClemWinPlugin : DesktopPlugin
 {
     public override void Initialize()

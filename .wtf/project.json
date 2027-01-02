@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "id": "clemca.clemwin",
+  "name": "ClemWin",
+  "language": "csharp",
+  "output": "exe",
+  "desktop": true,
+  "features": ["tray", "overlay", "shortcut"]
+}
